@@ -1,7 +1,7 @@
 # Gesture Transfer
 
 Transfer images between mobile and laptop using hand pinch gestures powered by MediaPipe Hands.
-
+    
 ## Features
 
 - **Hand Gesture Control**: Use natural pinch gestures (thumb + index finger) to pick and send images
