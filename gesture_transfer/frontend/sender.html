@@ -1,0 +1,701 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Gesture Transfer - Sender</title>
+    <link rel="stylesheet" href="/static/css/main.css">
+    <link rel="stylesheet" href="/static/css/sender.css">
+
+    <!-- jsQR for QR code scanning -->
+    <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
+</head>
+<body>
+    <div class="app-container">
+        <!-- Header -->
+        <header class="app-header">
+            <h1>📱 Sender</h1>
+            <div class="connection-badge" id="connection-badge">
+                <span class="status-dot"></span>
+                <span id="connection-text">Not Connected</span>
+            </div>
+        </header>
+
+        <!-- Main Content -->
+        <main class="main-content">
+            <!-- Connection Panel (shown when not connected) -->
+            <div class="panel connection-panel" id="connection-panel">
+                <h2>Connect to Receiver</h2>
+
+                <div class="connection-options" id="connection-options">
+                    <!-- QR Scanner -->
+                    <div class="option-card" id="qr-option">
+                        <h3>📷 Scan QR Code</h3>
+                        <p>Point camera at QR code on laptop</p>
+                        <button class="btn btn-primary" id="scan-qr-btn">Start Scanner</button>
+                    </div>
+
+                    <!-- Manual Entry -->
+                    <div class="option-card" id="manual-option">
+                        <h3>⌨️ Manual Entry</h3>
+                        <div class="input-group">
+                            <label for="session-id">Session ID (from laptop):</label>
+                            <input type="text" id="session-id" placeholder="Paste session ID here">
+                        </div>
+                        <button class="btn btn-primary" id="connect-btn">Connect</button>
+                    </div>
+                </div>
+
+                <!-- QR Scanner View -->
+                <div class="qr-scanner-view hidden" id="qr-scanner-view">
+                    <div class="scanner-container">
+                        <video id="qr-video" autoplay playsinline></video>
+                        <canvas id="qr-canvas"></canvas>
+                        <div class="scanner-overlay">
+                            <div class="scanner-frame"></div>
+                            <p>Point at QR code on laptop</p>
+                        </div>
+                    </div>
+                    <button class="btn btn-secondary" id="cancel-scan-btn">Cancel</button>
+                </div>
+            </div>
+
+            <!-- Transfer Panel (shown when connected) -->
+            <div class="panel transfer-panel hidden" id="transfer-panel">
+                <!-- Camera View -->
+                <div class="camera-container">
+                    <video id="camera-video" autoplay playsinline muted></video>
+                    <canvas id="overlay-canvas"></canvas>
+
+                    <!-- Status Overlay -->
+                    <div class="status-overlay">
+                        <div id="gesture-status" class="gesture-status">Loading hand detection...</div>
+                    </div>
+                </div>
+
+                <!-- Selected Image Preview -->
+                <div class="image-preview-container" id="image-preview-container">
+                    <div class="preview-placeholder" id="preview-placeholder">
+                        <span>No image selected</span>
+                    </div>
+                    <img id="selected-image-preview" class="hidden" alt="Selected image">
+                    <div class="preview-filename" id="preview-filename"></div>
+                </div>
+
+                <!-- Controls -->
+                <div class="controls">
+                    <button class="btn btn-primary btn-large" id="select-image-btn">
+                        📁 Select Image
+                    </button>
+                    <button class="btn btn-secondary" id="clear-image-btn" disabled>
+                        ✕ Clear
+                    </button>
+                </div>
+
+                <!-- Simple Send Button (fallback if gestures don't work) -->
+                <div class="controls" style="margin-top: 10px;">
+                    <button class="btn btn-primary btn-large" id="send-image-btn" disabled style="background: #4CAF50;">
+                        📤 Send Image
+                    </button>
+                </div>
+
+                <!-- Instructions -->
+                <div class="instructions-box">
+                    <p><strong>1.</strong> Select an image from your gallery</p>
+                    <p><strong>2.</strong> Pinch gesture OR tap "Send Image" button</p>
+                    <p><strong>3.</strong> Image will be sent to laptop</p>
+                </div>
+            </div>
+        </main>
+
+        <!-- Status Bar -->
+        <footer class="status-bar">
+            <span id="status">Initializing...</span>
+        </footer>
+    </div>
+
+    <!-- Scripts -->
+    <script src="/static/js/hand-detector.js"></script>
+    <script src="/static/js/gesture-recognizer.js"></script>
+    <script src="/static/js/ui-renderer.js"></script>
+    <script src="/static/js/audio-feedback.js"></script>
+    <script src="/static/js/websocket-client.js"></script>
+    <script src="/static/js/file-manager.js"></script>
+    <script src="/static/js/qr-scanner.js"></script>
+    <script src="/static/js/connection-manager.js"></script>
+    <script src="/static/js/app.js"></script>
+
+    <!-- MediaPipe - Load last -->
+    <script type="module">
+        import { FilesetResolver, HandLandmarker } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.8';
+        window.FilesetResolver = FilesetResolver;
+        window.HandLandmarker = HandLandmarker;
+        window.mediaPipeLoaded = true;
+        console.log('MediaPipe loaded successfully');
+        window.dispatchEvent(new Event('mediapipe-loaded'));
+    </script>
+
+    <script>
+        // Global variables
+        let wsClient = null;
+        let fileManager = null;
+        let audioFeedback = null;
+        let handDetector = null;
+        let gestureRecognizer = null;
+        let uiRenderer = null;
+        let isConnected = false;
+        let peerConnected = false;
+        let isHoldingImage = false;
+        let currentSessionId = null;
+
+        // DOM Elements
+        const statusEl = document.getElementById('status');
+        const gestureStatusEl = document.getElementById('gesture-status');
+        const connectionBadge = document.getElementById('connection-badge');
+        const connectionText = document.getElementById('connection-text');
+
+        function updateStatus(msg) {
+            statusEl.textContent = msg;
+            console.log('[Status]', msg);
+        }
+
+        function updateGestureStatus(msg) {
+            gestureStatusEl.textContent = msg;
+        }
+
+        function updateConnectionBadge() {
+            if (peerConnected) {
+                connectionBadge.classList.add('connected');
+                connectionText.textContent = 'Connected';
+            } else if (isConnected) {
+                connectionBadge.classList.remove('connected');
+                connectionText.textContent = 'Waiting...';
+            } else {
+                connectionBadge.classList.remove('connected');
+                connectionText.textContent = 'Not Connected';
+            }
+        }
+
+        // ============ QR Scanner ============
+        let qrVideo = null;
+        let qrCanvas = null;
+        let qrCtx = null;
+        let qrStream = null;
+        let qrScanning = false;
+
+        async function startQRScanner() {
+            qrVideo = document.getElementById('qr-video');
+            qrCanvas = document.getElementById('qr-canvas');
+            qrCtx = qrCanvas.getContext('2d', { willReadFrequently: true });
+
+            document.getElementById('connection-options').classList.add('hidden');
+            document.getElementById('qr-scanner-view').classList.remove('hidden');
+
+            // Try multiple camera configurations for better mobile compatibility
+            const cameraAttempts = [
+                { video: { facingMode: { exact: 'environment' }, width: 640, height: 480 } },
+                { video: { facingMode: 'environment', width: 640, height: 480 } },
+                { video: { facingMode: 'user', width: 640, height: 480 } },
+                { video: { width: 640, height: 480 } },
+                { video: true }
+            ];
+
+            let stream = null;
+            let lastError = null;
+
+            for (const constraints of cameraAttempts) {
+                try {
+                    console.log('Trying camera with:', JSON.stringify(constraints));
+                    stream = await navigator.mediaDevices.getUserMedia(constraints);
+                    console.log('Camera opened successfully');
+                    break;
+                } catch (err) {
+                    console.warn('Camera attempt failed:', err.message);
+                    lastError = err;
+                }
+            }
+
+            if (!stream) {
+                console.error('All camera attempts failed:', lastError);
+                updateStatus('Camera access denied. Use manual entry below.');
+                stopQRScanner();
+                alert('Could not access camera. Please use Manual Entry instead, or check browser camera permissions.');
+                return;
+            }
+
+            try {
+                qrStream = stream;
+                qrVideo.srcObject = stream;
+
+                // Wait for video to be ready
+                await new Promise((resolve, reject) => {
+                    qrVideo.onloadedmetadata = resolve;
+                    qrVideo.onerror = reject;
+                    setTimeout(() => reject(new Error('Video load timeout')), 5000);
+                });
+
+                await qrVideo.play();
+
+                qrCanvas.width = qrVideo.videoWidth || 640;
+                qrCanvas.height = qrVideo.videoHeight || 480;
+
+                qrScanning = true;
+                scanQRFrame();
+                updateStatus('Scanning for QR code...');
+            } catch (err) {
+                console.error('QR Scanner video error:', err);
+                updateStatus('Video error: ' + err.message);
+                stopQRScanner();
+            }
+        }
+
+        function scanQRFrame() {
+            if (!qrScanning) return;
+
+            if (qrVideo.readyState === qrVideo.HAVE_ENOUGH_DATA) {
+                qrCtx.drawImage(qrVideo, 0, 0, qrCanvas.width, qrCanvas.height);
+                const imageData = qrCtx.getImageData(0, 0, qrCanvas.width, qrCanvas.height);
+
+                const code = jsQR(imageData.data, imageData.width, imageData.height, {
+                    inversionAttempts: 'dontInvert'
+                });
+
+                if (code) {
+                    console.log('QR Found:', code.data);
+                    handleQRCode(code.data);
+                    return;
+                }
+            }
+            requestAnimationFrame(scanQRFrame);
+        }
+
+        function stopQRScanner() {
+            qrScanning = false;
+            if (qrStream) {
+                qrStream.getTracks().forEach(t => t.stop());
+                qrStream = null;
+            }
+            document.getElementById('connection-options').classList.remove('hidden');
+            document.getElementById('qr-scanner-view').classList.add('hidden');
+        }
+
+        function handleQRCode(data) {
+            stopQRScanner();
+            try {
+                const url = new URL(data);
+                const sessionId = url.searchParams.get('session');
+                if (sessionId) {
+                    document.getElementById('session-id').value = sessionId;
+                    connectToSession(sessionId);
+                } else {
+                    updateStatus('Invalid QR code - no session ID');
+                }
+            } catch (e) {
+                // Maybe it's just the session ID directly
+                if (data.length > 10) {
+                    document.getElementById('session-id').value = data;
+                    connectToSession(data);
+                } else {
+                    updateStatus('Invalid QR code');
+                }
+            }
+        }
+
+        // ============ WebSocket Connection ============
+        function connectToSession(sessionId) {
+            currentSessionId = sessionId;
+            const host = window.location.host;
+
+            updateStatus('Connecting to session...');
+
+            wsClient = new WebSocketClient();
+
+            wsClient.onConnect = () => {
+                isConnected = true;
+                updateStatus('Connected! Waiting for laptop...');
+                updateConnectionBadge();
+            };
+
+            wsClient.onDisconnect = () => {
+                isConnected = false;
+                peerConnected = false;
+                updateStatus('Disconnected');
+                updateConnectionBadge();
+            };
+
+            wsClient.onConnectionStatus = (status) => {
+                peerConnected = status.ready;
+                updateConnectionBadge();
+                if (status.ready) {
+                    updateStatus('Both devices connected!');
+                    showTransferPanel();
+                    if (audioFeedback) audioFeedback.playConnect();
+                }
+            };
+
+            wsClient.onTransferComplete = (data) => {
+                updateStatus('Image sent successfully!');
+                updateGestureStatus('Image sent! Select another.');
+                if (audioFeedback) audioFeedback.playDrop();
+                fileManager.clearSelection();
+                updateImagePreview();
+                document.getElementById('send-image-btn').disabled = true;
+            };
+
+            wsClient.onError = (err) => {
+                updateStatus('Connection error: ' + err.message);
+            };
+
+            wsClient.connect(host, sessionId, 'sender');
+        }
+
+        function showTransferPanel() {
+            document.getElementById('connection-panel').classList.add('hidden');
+            document.getElementById('transfer-panel').classList.remove('hidden');
+            startCamera();
+        }
+
+        // ============ Camera & Hand Detection ============
+        let video = null;
+        let canvas = null;
+        let isDetecting = false;
+        let cameraStream = null;
+
+        async function startCamera() {
+            video = document.getElementById('camera-video');
+            canvas = document.getElementById('overlay-canvas');
+
+            updateGestureStatus('Requesting camera access...');
+
+            // Check if mediaDevices is available (requires HTTPS or localhost)
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                console.error('mediaDevices not available - likely needs HTTPS');
+                updateGestureStatus('Camera requires HTTPS. Use Send button instead.');
+                showCameraError('Camera API not available. This usually means:\n\n1. You need HTTPS (secure connection)\n2. Or access via localhost\n\nYou can still use the "Send Image" button to transfer images.');
+                return;
+            }
+
+            // Try multiple camera configurations for mobile compatibility
+            const cameraAttempts = [
+                { video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } } },
+                { video: { facingMode: { exact: 'user' }, width: 640, height: 480 } },
+                { video: { facingMode: 'environment', width: 640, height: 480 } },
+                { video: { width: 640, height: 480 } },
+                { video: true }
+            ];
+
+            let stream = null;
+            let lastError = null;
+
+            for (const constraints of cameraAttempts) {
+                try {
+                    console.log('Trying camera with:', JSON.stringify(constraints));
+                    updateGestureStatus('Trying camera...');
+                    stream = await navigator.mediaDevices.getUserMedia(constraints);
+                    console.log('Camera opened successfully');
+                    break;
+                } catch (err) {
+                    console.warn('Camera attempt failed:', err.name, err.message);
+                    lastError = err;
+                }
+            }
+
+            if (!stream) {
+                console.error('All camera attempts failed:', lastError);
+                const errorMsg = lastError ? lastError.message : 'Unknown error';
+                updateGestureStatus('Camera failed - use Send button');
+
+                let helpMessage = 'Could not access camera.\n\n';
+                if (lastError && lastError.name === 'NotAllowedError') {
+                    helpMessage += 'Permission denied. Please:\n1. Check browser camera permissions\n2. Allow camera access when prompted\n3. Refresh the page and try again';
+                } else if (lastError && lastError.name === 'NotFoundError') {
+                    helpMessage += 'No camera found on this device.';
+                } else if (lastError && lastError.name === 'NotReadableError') {
+                    helpMessage += 'Camera is in use by another app. Close other apps using the camera.';
+                } else if (lastError && lastError.name === 'OverconstrainedError') {
+                    helpMessage += 'Camera does not support the requested settings.';
+                } else {
+                    helpMessage += 'Error: ' + errorMsg + '\n\nThis might be because:\n- HTTP connection (HTTPS required)\n- Camera permissions blocked\n- Another app using camera';
+                }
+                helpMessage += '\n\nYou can still use the "Send Image" button!';
+
+                showCameraError(helpMessage);
+                return;
+            }
+
+            try {
+                cameraStream = stream;
+                video.srcObject = stream;
+
+                // Wait for video metadata
+                await new Promise((resolve, reject) => {
+                    video.onloadedmetadata = resolve;
+                    video.onerror = (e) => reject(new Error('Video load error'));
+                    setTimeout(() => resolve(), 3000); // Timeout fallback
+                });
+
+                await video.play();
+
+                canvas.width = video.videoWidth || 640;
+                canvas.height = video.videoHeight || 480;
+
+                uiRenderer = new UIRenderer(canvas);
+                updateGestureStatus('Camera ready! Loading hand detection...');
+
+                // Initialize hand detection
+                initHandDetection();
+            } catch (err) {
+                console.error('Video playback error:', err);
+                updateGestureStatus('Video error - use Send button');
+                showCameraError('Camera opened but video failed to play.\n\nError: ' + err.message + '\n\nYou can still use the "Send Image" button!');
+            }
+        }
+
+        function showCameraError(message) {
+            // Show alert with helpful message
+            alert(message);
+        }
+
+        async function initHandDetection() {
+            // Wait for MediaPipe
+            if (!window.mediaPipeLoaded) {
+                updateGestureStatus('Loading MediaPipe...');
+                await new Promise(resolve => {
+                    window.addEventListener('mediapipe-loaded', resolve, { once: true });
+                    // Timeout after 10 seconds
+                    setTimeout(resolve, 10000);
+                });
+            }
+
+            if (!window.FilesetResolver || !window.HandLandmarker) {
+                updateGestureStatus('Hand detection unavailable - use Send button');
+                return;
+            }
+
+            try {
+                handDetector = new HandDetector();
+                await handDetector.initialize();
+
+                gestureRecognizer = new GestureRecognizer();
+                setupGestureCallbacks();
+
+                handDetector.start();
+                isDetecting = true;
+                updateGestureStatus('Show your hand');
+                detectLoop();
+            } catch (err) {
+                console.error('Hand detection error:', err);
+                updateGestureStatus('Hand detection failed - use Send button');
+            }
+        }
+
+        function setupGestureCallbacks() {
+            gestureRecognizer.onPinchStart = () => {
+                if (fileManager && fileManager.hasSelection() && !isHoldingImage) {
+                    isHoldingImage = true;
+                    if (audioFeedback) audioFeedback.playPick();
+                    updateGestureStatus('Holding image - release to send');
+                }
+            };
+
+            gestureRecognizer.onPinchEnd = () => {
+                if (isHoldingImage) {
+                    if (peerConnected) {
+                        sendImage();
+                    } else {
+                        updateGestureStatus('Not connected to receiver');
+                    }
+                    isHoldingImage = false;
+                }
+            };
+        }
+
+        function detectLoop() {
+            if (!isDetecting || !video || !handDetector) return;
+
+            if (video.readyState >= 2) {
+                const results = handDetector.processFrame(video, performance.now());
+
+                if (uiRenderer) {
+                    uiRenderer.clear();
+                    uiRenderer.drawVideoFrame(video);
+                }
+
+                if (results && results.landmarks && results.landmarks.length > 0) {
+                    const gesture = gestureRecognizer.detectPinch(results.landmarks);
+
+                    if (uiRenderer) {
+                        uiRenderer.drawHand(gesture.landmarks, gesture.isPinching);
+                        uiRenderer.drawPinchIndicator(gesture.pinchPoint, gesture.isPinching, gesture.confidence);
+
+                        if (isHoldingImage && fileManager && fileManager.selectedImage) {
+                            uiRenderer.drawHeldImage(fileManager.selectedImage, gesture.pinchPoint);
+                        }
+                    }
+                } else {
+                    gestureRecognizer.detectPinch(null);
+                }
+            }
+
+            requestAnimationFrame(detectLoop);
+        }
+
+        // ============ File Manager ============
+        function setupFileManager() {
+            fileManager = new FileManager();
+
+            fileManager.onImageSelected = (image, filename) => {
+                updateImagePreview();
+                updateGestureStatus('Pinch to pick up OR tap Send');
+                document.getElementById('clear-image-btn').disabled = false;
+                document.getElementById('send-image-btn').disabled = !peerConnected;
+            };
+
+            fileManager.onImageCleared = () => {
+                updateImagePreview();
+                document.getElementById('clear-image-btn').disabled = true;
+                document.getElementById('send-image-btn').disabled = true;
+            };
+
+            fileManager.onError = (err) => {
+                updateStatus('File error: ' + err.message);
+            };
+        }
+
+        function updateImagePreview() {
+            const preview = document.getElementById('selected-image-preview');
+            const placeholder = document.getElementById('preview-placeholder');
+            const filename = document.getElementById('preview-filename');
+
+            if (fileManager && fileManager.hasSelection()) {
+                preview.src = fileManager.selectedImageData;
+                preview.classList.remove('hidden');
+                placeholder.classList.add('hidden');
+                filename.textContent = fileManager.selectedFilename;
+            } else {
+                preview.classList.add('hidden');
+                placeholder.classList.remove('hidden');
+                filename.textContent = '';
+            }
+        }
+
+        function sendImage() {
+            if (!fileManager || !fileManager.hasSelection()) {
+                updateStatus('No image selected');
+                return;
+            }
+            if (!wsClient || !peerConnected) {
+                updateStatus('Not connected');
+                return;
+            }
+
+            const payload = fileManager.getTransferPayload();
+            wsClient.send(payload);
+            updateGestureStatus('Sending...');
+            updateStatus('Sending image...');
+        }
+
+        // ============ Event Listeners ============
+        document.addEventListener('DOMContentLoaded', () => {
+            updateStatus('Ready');
+
+            // Initialize audio feedback
+            audioFeedback = new AudioFeedback();
+
+            // Initialize file manager
+            setupFileManager();
+
+            // QR Scanner buttons
+            document.getElementById('scan-qr-btn').addEventListener('click', () => {
+                audioFeedback.initialize();
+                startQRScanner();
+            });
+
+            document.getElementById('cancel-scan-btn').addEventListener('click', stopQRScanner);
+
+            // Manual connect
+            document.getElementById('connect-btn').addEventListener('click', () => {
+                audioFeedback.initialize();
+                const sessionId = document.getElementById('session-id').value.trim();
+                if (!sessionId) {
+                    updateStatus('Please enter Session ID from laptop');
+                    return;
+                }
+                connectToSession(sessionId);
+            });
+
+            // Select image
+            document.getElementById('select-image-btn').addEventListener('click', () => {
+                audioFeedback.initialize();
+                fileManager.openPicker();
+            });
+
+            // Clear image
+            document.getElementById('clear-image-btn').addEventListener('click', () => {
+                fileManager.clearSelection();
+                isHoldingImage = false;
+            });
+
+            // Send button (manual fallback)
+            document.getElementById('send-image-btn').addEventListener('click', () => {
+                sendImage();
+            });
+
+            // Check URL params for auto-connect
+            const params = new URLSearchParams(window.location.search);
+            const sessionFromUrl = params.get('session');
+            if (sessionFromUrl) {
+                document.getElementById('session-id').value = sessionFromUrl;
+                setTimeout(() => connectToSession(sessionFromUrl), 500);
+            }
+        });
+    </script>
+
+    <style>
+        .scanner-container {
+            position: relative;
+            width: 100%;
+            max-width: 400px;
+            margin: 0 auto;
+        }
+        .scanner-container video, .scanner-container canvas {
+            width: 100%;
+            border-radius: 12px;
+        }
+        .scanner-container canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+        }
+        .scanner-overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+        }
+        .scanner-frame {
+            width: 200px;
+            height: 200px;
+            border: 3px solid var(--primary-color);
+            border-radius: 12px;
+        }
+        .scanner-overlay p {
+            margin-top: 15px;
+            color: white;
+            text-shadow: 0 2px 4px rgba(0,0,0,0.8);
+        }
+        .qr-scanner-view {
+            padding: 20px;
+            text-align: center;
+        }
+        .qr-scanner-view button {
+            margin-top: 20px;
+        }
+    </style>
+</body>
+</html>

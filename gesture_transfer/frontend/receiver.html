@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gesture Transfer - Receiver</title>
+    <link rel="stylesheet" href="/static/css/main.css">
+    <link rel="stylesheet" href="/static/css/receiver.css">
+
+    <!-- MediaPipe Tasks Vision -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/vision_bundle.mjs" type="module"></script>
+    <script>
+        // Load MediaPipe as global
+        import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/vision_bundle.mjs').then(module => {
+            window.FilesetResolver = module.FilesetResolver;
+            window.HandLandmarker = module.HandLandmarker;
+            console.log('MediaPipe loaded');
+            window.dispatchEvent(new Event('mediapipe-loaded'));
+        });
+    </script>
+</head>
+<body>
+    <div class="app-container">
+        <!-- Header -->
+        <header class="app-header">
+            <h1>💻 Receiver</h1>
+            <div class="connection-badge" id="connection-badge">
+                <span class="status-dot"></span>
+                <span id="connection-text">Waiting for connection...</span>
+            </div>
+        </header>
+
+        <!-- Main Content -->
+        <main class="main-content">
+            <!-- Session Setup Panel -->
+            <div class="panel session-panel" id="session-panel">
+                <h2>Session Setup</h2>
+
+                <div class="qr-container">
+                    <div id="qr-code-placeholder" class="qr-placeholder">
+                        <span>Generating QR code...</span>
+                    </div>
+                    <img id="qr-code-image" class="qr-code hidden" alt="QR Code">
+                </div>
+
+                <div class="session-info">
+                    <div class="info-row">
+                        <span class="label">Session ID:</span>
+                        <code id="session-id-display">---</code>
+                        <button class="btn btn-small" id="copy-session-btn" title="Copy">📋</button>
+                    </div>
+                    <div class="info-row">
+                        <span class="label">Server URL:</span>
+                        <code id="server-url-display">---</code>
+                        <button class="btn btn-small" id="copy-url-btn" title="Copy">📋</button>
+                    </div>
+                </div>
+
+                <p class="instructions">
+                    Scan this QR code with your phone, or enter the Session ID manually.
+                </p>
+
+                <button class="btn btn-secondary" id="new-session-btn">Generate New Session</button>
+            </div>
+
+            <!-- Receive Panel (shown when connected) -->
+            <div class="panel receive-panel hidden" id="receive-panel">
+                <div class="two-column">
+                    <!-- Camera/Drop Zone -->
+                    <div class="camera-section">
+                        <h3>Hand Detection</h3>
+                        <div class="camera-container">
+                            <video id="camera-video" autoplay playsinline muted></video>
+                            <canvas id="overlay-canvas"></canvas>
+
+                            <div class="status-overlay">
+                                <div id="gesture-status" class="gesture-status">Show your hand</div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Incoming Image -->
+                    <div class="incoming-section">
+                        <h3>Incoming Image</h3>
+                        <div class="incoming-container" id="incoming-container">
+                            <div class="incoming-placeholder" id="incoming-placeholder">
+                                <span>Waiting for image...</span>
+                            </div>
+                            <img id="incoming-image" class="incoming-image hidden" alt="Incoming image">
+                        </div>
+                        <div id="incoming-filename" class="incoming-filename"></div>
+                        <p class="incoming-hint" id="incoming-hint">
+                            Pinch to accept OR click the button below
+                        </p>
+                        <button class="btn btn-primary" id="accept-btn" disabled style="margin-top: 10px; background: #4CAF50; font-size: 16px; padding: 12px 24px;">
+                            📥 Accept & Download
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Received Gallery -->
+                <div class="gallery-section">
+                    <h3>Received Images <span id="gallery-count">(0)</span></h3>
+                    <div class="gallery" id="received-gallery">
+                        <div class="gallery-empty">No images received yet</div>
+                    </div>
+                </div>
+            </div>
+        </main>
+
+        <!-- Status Bar -->
+        <footer class="status-bar">
+            <span id="status">Initializing...</span>
+        </footer>
+    </div>
+
+    <!-- Scripts -->
+    <script src="/static/js/hand-detector.js"></script>
+    <script src="/static/js/gesture-recognizer.js"></script>
+    <script src="/static/js/ui-renderer.js"></script>
+    <script src="/static/js/audio-feedback.js"></script>
+    <script src="/static/js/websocket-client.js"></script>
+    <script src="/static/js/file-manager.js"></script>
+    <script src="/static/js/connection-manager.js"></script>
+    <script src="/static/js/app.js"></script>
+
+    <script>
+        /**
+         * Receiver Application
+         */
+        class ReceiverApp extends GestureTransferApp {
+            constructor() {
+                super("receiver");
+                this.fileManager = new FileManager();
+                this.pendingImage = null;
+                this.receivedImages = [];
+                this.isAccepting = false;
+                this.currentGesture = null;
+            }
+
+            async initialize() {
+                // Wait for MediaPipe to load
+                if (typeof FilesetResolver === 'undefined') {
+                    await new Promise(resolve => {
+                        window.addEventListener('mediapipe-loaded', resolve, { once: true });
+                    });
+                }
+
+                // Get DOM elements
+                this.video = document.getElementById('camera-video');
+                this.canvas = document.getElementById('overlay-canvas');
+
+                // Initialize base app
+                const success = await super.initialize();
+                if (!success) return false;
+
+                // Setup UI
+                this.setupUIEvents();
+
+                // Create initial session
+                await this.createNewSession();
+
+                // Start camera (non-blocking - app works without camera)
+                const cameraSuccess = await this.startCamera("user");
+                if (cameraSuccess) {
+                    // Start detection loop only if camera works
+                    this.startDetectionLoop();
+                } else {
+                    // Camera failed - show helpful message
+                    this.updateGestureStatus("No camera - use Accept button");
+                    this.updateStatus("Camera not available - use Accept button to download images");
+                    // Hide camera section or show placeholder
+                    const cameraContainer = document.querySelector('.camera-container');
+                    if (cameraContainer) {
+                        cameraContainer.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:200px;background:#333;border-radius:8px;color:#888;"><p>Camera not available<br>Use the Accept button to download images</p></div>';
+                    }
+                }
+
+                return true;
+            }
+
+            setupGestureCallbacks() {
+                this.gestureRecognizer.onPinchStart = (pinchPoint) => {
+                    if (this.pendingImage) {
+                        this.isAccepting = true;
+                        this.updateGestureStatus("Hold pinch to confirm...");
+                    }
+                };
+
+                this.gestureRecognizer.onPinchEnd = (pinchPoint, duration) => {
+                    if (this.isAccepting && this.pendingImage) {
+                        // Accept and download the image
+                        this.acceptImage();
+                    }
+                    this.isAccepting = false;
+                };
+
+                this.gestureRecognizer.onPinchHold = (pinchPoint, duration) => {
+                    if (this.isAccepting && duration > 500) {
+                        this.updateGestureStatus("Release to download!");
+                    }
+                };
+            }
+
+            setupWebSocketCallbacks() {
+                super.setupWebSocketCallbacks();
+
+                this.wsClient.onImageReceived = (data) => {
+                    this.handleIncomingImage(data);
+                };
+
+                this.wsClient.onConnectionStatus = (status) => {
+                    this.connectionManager.updateStatus(status);
+
+                    if (status.ready) {
+                        this.state = AppState.CONNECTED;
+                        this.updateStatus("Connected - Ready to receive");
+                        document.getElementById('session-panel').classList.add('hidden');
+                        document.getElementById('receive-panel').classList.remove('hidden');
+                    }
+
+                    this.updateConnectionBadge();
+                };
+            }
+
+            setupUIEvents() {
+                // New session button
+                document.getElementById('new-session-btn').addEventListener('click', () => {
+                    this.createNewSession();
+                });
+
+                // Copy buttons
+                document.getElementById('copy-session-btn').addEventListener('click', () => {
+                    this.copyToClipboard(this.connectionManager.sessionId);
+                });
+
+                document.getElementById('copy-url-btn').addEventListener('click', () => {
+                    this.copyToClipboard(this.connectionManager.serverUrl);
+                });
+
+                // Accept button (fallback for no camera)
+                document.getElementById('accept-btn').addEventListener('click', () => {
+                    if (this.pendingImage) {
+                        this.acceptImage();
+                    }
+                });
+            }
+
+            async createNewSession() {
+                try {
+                    this.updateStatus("Creating session...");
+
+                    const sessionData = await this.connectionManager.createSession();
+
+                    // Update UI
+                    document.getElementById('session-id-display').textContent = sessionData.session_id;
+                    document.getElementById('server-url-display').textContent = sessionData.server_url;
+
+                    // Load QR code
+                    const qrImage = document.getElementById('qr-code-image');
+                    const qrPlaceholder = document.getElementById('qr-code-placeholder');
+
+                    qrImage.onload = () => {
+                        qrPlaceholder.classList.add('hidden');
+                        qrImage.classList.remove('hidden');
+                    };
+                    qrImage.src = this.connectionManager.getQRCodeUrl();
+
+                    // Connect to WebSocket
+                    const host = window.location.host;
+                    this.connect(host, sessionData.session_id);
+
+                    this.updateStatus("Waiting for phone to connect...");
+
+                } catch (error) {
+                    this.updateStatus(`Error: ${error.message}`);
+                    this.audioFeedback.playError();
+                }
+            }
+
+            handleIncomingImage(data) {
+                this.pendingImage = {
+                    data: data.image_data,
+                    filename: data.filename || 'received-image.jpg',
+                    timestamp: data.timestamp
+                };
+
+                // Show preview
+                const preview = document.getElementById('incoming-image');
+                const placeholder = document.getElementById('incoming-placeholder');
+                const filename = document.getElementById('incoming-filename');
+                const hint = document.getElementById('incoming-hint');
+                const acceptBtn = document.getElementById('accept-btn');
+
+                preview.src = this.pendingImage.data;
+                preview.classList.remove('hidden');
+                placeholder.classList.add('hidden');
+                filename.textContent = this.pendingImage.filename;
+                hint.textContent = "Pinch to accept OR click button below!";
+                hint.classList.add('highlight');
+
+                // Enable accept button
+                acceptBtn.disabled = false;
+
+                // Play sound
+                this.audioFeedback.playConnect();
+
+                this.updateGestureStatus("Image received! Pinch or click Accept");
+                this.updateStatus("Image received - click Accept to download");
+            }
+
+            acceptImage() {
+                if (!this.pendingImage) return;
+
+                // Trigger browser download
+                this.fileManager.downloadImage(this.pendingImage.data, this.pendingImage.filename);
+
+                // Add to gallery
+                this.addToGallery(this.pendingImage);
+
+                // Play sound
+                this.audioFeedback.playDrop();
+
+                // Clear pending
+                this.clearPendingImage();
+
+                this.updateGestureStatus("Image saved! Waiting for next...");
+            }
+
+            clearPendingImage() {
+                this.pendingImage = null;
+
+                const preview = document.getElementById('incoming-image');
+                const placeholder = document.getElementById('incoming-placeholder');
+                const filename = document.getElementById('incoming-filename');
+                const hint = document.getElementById('incoming-hint');
+                const acceptBtn = document.getElementById('accept-btn');
+
+                preview.classList.add('hidden');
+                placeholder.classList.remove('hidden');
+                placeholder.querySelector('span').textContent = 'Waiting for image...';
+                filename.textContent = '';
+                hint.textContent = 'Pinch to accept OR click the button below';
+                hint.classList.remove('highlight');
+
+                // Disable accept button
+                acceptBtn.disabled = true;
+            }
+
+            addToGallery(imageInfo) {
+                this.receivedImages.push(imageInfo);
+
+                const gallery = document.getElementById('received-gallery');
+                const emptyMsg = gallery.querySelector('.gallery-empty');
+
+                if (emptyMsg) {
+                    emptyMsg.remove();
+                }
+
+                // Create gallery item
+                const item = document.createElement('div');
+                item.className = 'gallery-item';
+
+                const img = document.createElement('img');
+                img.src = imageInfo.data;
+                img.alt = imageInfo.filename;
+
+                const info = document.createElement('div');
+                info.className = 'gallery-item-info';
+                info.textContent = imageInfo.filename;
+
+                // Download on click
+                item.addEventListener('click', () => {
+                    this.fileManager.downloadImage(imageInfo.data, imageInfo.filename);
+                });
+
+                item.appendChild(img);
+                item.appendChild(info);
+                gallery.insertBefore(item, gallery.firstChild);
+
+                // Update count
+                document.getElementById('gallery-count').textContent = `(${this.receivedImages.length})`;
+            }
+
+            handleDetectionResults(results) {
+                if (results.landmarks && results.landmarks.length > 0) {
+                    this.currentGesture = this.gestureRecognizer.detectPinch(results.landmarks);
+                } else {
+                    this.currentGesture = this.gestureRecognizer.detectPinch(null);
+                }
+            }
+
+            render() {
+                if (!this.uiRenderer) return;
+
+                // Draw drop zone indicator
+                this.uiRenderer.drawDropZone(this.isAccepting && this.pendingImage);
+
+                if (this.currentGesture && this.currentGesture.landmarks) {
+                    // Draw hand
+                    this.uiRenderer.drawHand(
+                        this.currentGesture.landmarks,
+                        this.currentGesture.isPinching
+                    );
+
+                    // Draw pinch indicator
+                    this.uiRenderer.drawPinchIndicator(
+                        this.currentGesture.pinchPoint,
+                        this.currentGesture.isPinching,
+                        this.currentGesture.confidence
+                    );
+                }
+            }
+
+            copyToClipboard(text) {
+                navigator.clipboard.writeText(text).then(() => {
+                    this.updateStatus("Copied to clipboard!");
+                    setTimeout(() => {
+                        this.updateStatus("Waiting for phone to connect...");
+                    }, 1500);
+                }).catch(err => {
+                    console.error("Copy failed:", err);
+                });
+            }
+
+            updateConnectionBadge() {
+                const badge = document.getElementById('connection-badge');
+                const text = document.getElementById('connection-text');
+
+                if (this.connectionManager.peerConnected) {
+                    badge.classList.add('connected');
+                    text.textContent = 'Phone Connected';
+                } else if (this.wsClient.isConnected) {
+                    badge.classList.remove('connected');
+                    text.textContent = 'Waiting for phone...';
+                } else {
+                    badge.classList.remove('connected');
+                    text.textContent = 'Not Connected';
+                }
+            }
+
+            updateGestureStatus(message) {
+                const el = document.getElementById('gesture-status');
+                if (el) el.textContent = message;
+            }
+        }
+
+        // Initialize app when DOM is ready
+        document.addEventListener('DOMContentLoaded', async () => {
+            // Check compatibility
+            const compat = GestureTransferApp.checkCompatibility();
+            if (!compat.compatible) {
+                document.getElementById('status').textContent =
+                    `Browser missing: ${compat.missing.join(', ')}`;
+                return;
+            }
+
+            const app = new ReceiverApp();
+            await app.initialize();
+        });
+    </script>
+</body>
+</html>
